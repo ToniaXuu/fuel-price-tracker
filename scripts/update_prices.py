@@ -75,6 +75,14 @@ P98_SPREAD = 1.00             # 山东 98# 与 95# 的稳定价差（元/升）�
 DIRECTION_DOWN = {"下调", "下降", "降低", "下跌", "降", "跌"}
 DIRECTION_UP = {"上涨", "上调", "提高", "涨"}
 
+# 搁浅词表（同样只认真源，不猜）
+# ⚠️ 2026-12-11 事故根因：原正则写死 `不作调整`，而源站 12-10 这轮写的是
+#    「2026年12月10日24时起，国内汽、柴油分别**搁浅不调价**」——没有「不作调整」四个字，
+#    于是这一轮被整条跳过。哨兵随即发现「页面比库新却没解析出任何东西」→ 判源故障 →
+#    workflow exit(1) 失败，通知却说「数据源异常」。看起来像三个源全挂，实际只漏了一个词。
+#    教训：同方向词一样，搁浅也必须走**显式词表**，源站换说法时不能靠运气。
+FLAT_WORDS = {"搁浅", "不作调整", "不调价", "不调整", "维持不变"}
+
 # ============ 合理性闸门（拒写阈值）============
 MAX_ROUND_DELTA = 1.00        # 单轮每升变动上限（元/升）；史上最大单轮约 0.93
 PRICE_FLOOR, PRICE_CEIL = 5.0, 11.0   # 92#/95#/0# 的绝对区间
@@ -523,14 +531,24 @@ def fetch_tuanyou_adjustments(last_known_date):
         print(f"  📅 {date_str}: 汽油 {gas_amt:+d}元/吨, 柴油 {diesel_amt:+d}元/吨 [{adj_type}]")
         adjustments.append((date_str, adj_type, gas_amt, diesel_amt))
 
-    # --- ② 搁浅轮次（标题里的「不作调整」）---
+    # --- ② 搁浅轮次（标题/摘要里的「搁浅」「不作调整」「不调价」…）---
     # 摘要只讲涨跌，搁浅必须单独捞；否则时间轴会凭空多出一个更长的间隔。
-    flat_re = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日[^\"<]*?不作调整")
-    for year, month, day in flat_re.findall(html):
+    # 词表见 FLAT_WORDS：长词优先，避免被短词抢先切走。
+    _flat_alt = "|".join(
+        re.escape(w) for w in sorted(FLAT_WORDS, key=len, reverse=True)
+    )
+    flat_re = re.compile(
+        r"(\d{4})年(\d{1,2})月(\d{1,2})日[^\"<]{0,60}?(" + _flat_alt + r")"
+    )
+    for year, month, day, flat_word in flat_re.findall(html):
         date_str = f"{year}-{int(month):02d}-{int(day):02d}"
         if last_known_date and date_str <= last_known_date:
             continue
-        print(f"  📅 {date_str}: 搁浅（不作调整）")
+        # 同一轮「搁浅」会在摘要、title、正文里各出现一次，只在源头收一次，
+        # 否则日志会像源站发了三条公告，掩盖真实轮次数。
+        if any(r[0] == date_str for r in adjustments):
+            continue
+        print(f"  📅 {date_str}: 搁浅（命中「{flat_word}」）")
         adjustments.append((date_str, "flat", 0, 0))
 
     # --- 健康哨兵 ---
